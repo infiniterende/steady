@@ -20,6 +20,7 @@ import {
   type DayKey,
 } from "@/lib/dates";
 import { POINTS } from "@/lib/domain";
+import type { Reflection } from "@/lib/journal";
 import { habitSizes } from "@/lib/sizes";
 import {
   latestValue,
@@ -474,6 +475,7 @@ export async function getJournalEntries(userId: string, limit = 30) {
     mood: r.mood,
     title: r.title,
     body: r.body,
+    tags: r.tags,
     updatedAt: r.updatedAt,
     photoCount: r._count.photos,
     photos: r.photos.flatMap((p) =>
@@ -951,4 +953,45 @@ export async function getWorkBoard(userId: string, day: DayKey) {
       done: progress.get(m.id)?.done ?? 0,
     })),
   };
+}
+
+/* ---------------- Journal reflections ---------------- */
+
+type ReflectionRow = {
+  period: "WEEK" | "MONTH";
+  startDate: Date;
+  endDate: Date;
+  entryCount: number;
+  headline: string;
+  body: string;
+  highlights: string[];
+  question: string;
+  source: string;
+  createdAt: Date;
+};
+
+export function toReflection(r: ReflectionRow): Reflection {
+  return {
+    period: r.period === "WEEK" ? "week" : "month",
+    startDay: dateToKey(r.startDate),
+    endDay: dateToKey(r.endDate),
+    entryCount: r.entryCount,
+    headline: r.headline,
+    body: r.body,
+    highlights: r.highlights,
+    question: r.question,
+    source: r.source === "claude" ? "claude" : "stats",
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+/** The latest saved week and month reflections. */
+export async function getReflections(userId: string) {
+  const rows = await prisma.journalReflection.findMany({ where: { userId } });
+  const out: Partial<Record<"week" | "month", Reflection>> = {};
+  for (const r of rows) {
+    const v = toReflection(r);
+    out[v.period] = v;
+  }
+  return out;
 }

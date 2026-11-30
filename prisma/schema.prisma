@@ -52,6 +52,7 @@ model Profile {
   pointEvents    PointEvent[]
   reminders      Reminder[]
   journal        JournalEntry[]
+  reflections    JournalReflection[]
   events         CalendarEvent[]
   focus          FocusSession[]
   planner        PlannerItem[]
@@ -260,6 +261,7 @@ model JournalEntry {
   mood      Int? // 1 (sad) … 5 (great)
   title     String   @default("")
   body      String   @default("")
+  tags      String[] @default([]) // theme keys from THEMES in src/lib/journal.ts, or the user's own words
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -268,6 +270,31 @@ model JournalEntry {
 
   @@unique([userId, date])
   @@index([userId, date])
+}
+
+enum ReflectionPeriod {
+  WEEK
+  MONTH
+}
+
+/// The latest "Reflect on my week / month" for each period; writing a new one replaces it.
+model JournalReflection {
+  id         String           @id @default(cuid())
+  userId     String           @db.Uuid
+  period     ReflectionPeriod
+  startDate  DateTime         @db.Date
+  endDate    DateTime         @db.Date
+  entryCount Int
+  headline   String
+  body       String
+  highlights String[]
+  question   String           @default("")
+  source     String // "claude" or "stats"
+  createdAt  DateTime         @default(now())
+
+  user Profile @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, period])
 }
 
 /// A photo attached to a journal entry, stored in the private "journal" bucket.

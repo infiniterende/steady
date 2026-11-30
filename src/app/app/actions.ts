@@ -3,15 +3,17 @@
 import { revalidatePath } from "next/cache";
 import type { Domain, GoalKind, HabitSize, PlannerKind, Priority, WorkStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { requireProfile, getToday } from "@/lib/data";
+import { requireProfile, getToday, toReflection } from "@/lib/data";
 import { removeObjects, signUpload, statObjects, UPLOAD_SIZE_HEADER } from "@/lib/gcs";
-import { isDayKey, keyToDate, parseTime, type DayKey } from "@/lib/dates";
+import { addDays, dateToKey, isDayKey, keyToDate, parseTime, type DayKey } from "@/lib/dates";
 import { DOMAINS, POINTS } from "@/lib/domain";
 import { defaultMilestones, fmtNum } from "@/lib/goals";
 import { ruleFirstStep } from "@/lib/firstStep";
 import { SIZES } from "@/lib/sizes";
 import { STARTERS } from "@/lib/starters";
 import { PHOTOS_PER_ENTRY, PHOTO_MAX_BYTES, PHOTO_MAX_MB, PHOTO_TYPES } from "@/lib/photos";
+import { COACH_ANSWER_MAX, COACH_TOPICS, REFLECT_DAYS, REFLECT_MIN_ENTRIES, answersSummary, entryTags, normalizeTags, statsReflection, suggestTags, type CoachTopic, type CoachTurn, type ReflectPeriod, type Reflection } from "@/lib/journal";
+import { coachQuestion, coachReflection, coachWrapUp } from "@/lib/journalCoach";
 import { PLANNER_KINDS, REMIND_VALUES, TINT_KEYS } from "@/lib/planner";
 import { POINT_OPTIONS as WORK_POINTS, WORK_STATUSES } from "@/lib/work";
 
@@ -547,15 +549,16 @@ export async function setNotificationSetting(key: "quietHours" | "weeklyDigest",
 
 /* ---------------- Journal ---------------- */
 
-export async function saveJournal(input: { day: string; mood: number | null; title: string; body: string }): Promise<ActionResult> {
+export async function saveJournal(input: { day: string; mood: number | null; title: string; body: string; tags?: string[] }): Promise<ActionResult> {
   const me = await requireProfile();
   const today = await getToday();
   const day = isDayKey(input.day) ? input.day : today;
   if (day > today) return fail("You can't journal a future day.");
   const mood = input.mood === null ? null : Number(input.mood);
   if (mood !== null && (!Number.isInteger(mood) || mood < 1 || mood > 5)) return fail("Pick a mood from 1 to 5.");
-  const body = input.body.trim().slice(0, 5000);
+  const body = input.body.trim().slice(0, 12000);
   const title = input.title.trim().slice(0, 80);
+  const tags = input.tags === undefined ? undefined : normalizeTags(input.tags);
   const date = keyToDate(day);
   if (!body && !title && mood === null) {
     const existing = await prisma.journalEntry.findUnique({ where: { userId_date: { userId: me.id, date } }, include: { _count: { select: { photos: true } } } });
@@ -563,11 +566,93 @@ export async function saveJournal(input: { day: string; mood: number | null; tit
   }
   await prisma.journalEntry.upsert({
     where: { userId_date: { userId: me.id, date } },
-    create: { userId: me.id, date, mood, title, body },
-    update: { mood, title, body },
+    create: { userId: me.id, date, mood, title, body, tags: tags ?? [] },
+    update: { mood, title, body, ...(tags ? { tags } : {}) },
   });
   revalidateApp();
   return ok;
+}
+
+/* ---------------- Guided journal ---------------- */
+
+const TOPIC_KEYS = new Set<string>(COACH_TOPICS.map((t) => t.key));
+
+function cleanTurns(raw: unknown): CoachTurn[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 20)
+    .filter((t): t is CoachTurn => !!t && TOPIC_KEYS.has(t.topic) && typeof t.question === "string" && typeof t.answer === "string")
+    .map((t) => ({ topic: t.topic, question: t.question.slice(0, 240), answer: t.answer.slice(0, COACH_ANSWER_MAX) }));
+}
+
+export type CoachQuestionResult = { ok: true; question: string; followUp: boolean; source: "claude" | "script" } | { ok: false; error: string };
+
+export async function journalCoachQuestion(input: { day: string; turns: CoachTurn[]; topic: CoachTopic; mayFollowUp: boolean }): Promise<CoachQuestionResult> {
+  const me = await requireProfile();
+  const topic = COACH_TOPICS.find((t) => t.key === input.topic);
+  if (!topic) return { ok: false, error: "Unknown question." };
+  const day = await dayOr(input.day);
+  const photoCount = await prisma.journalPhoto.count({ where: { userId: me.id, entry: { date: keyToDate(day) } } });
+  const ai = await coachQuestion({ turns: cleanTurns(input.turns), topic: topic.key, mayFollowUp: Boolean(input.mayFollowUp), photoCount });
+  if (ai) return { ok: true, ...ai, source: "claude" };
+  return { ok: true, question: topic.question, followUp: false, source: "script" };
+}
+
+export type CoachWrapUpResult =
+  | { ok: true; summary: string; title: string; mood: number | null; tags: string[]; advice: string; source: "claude" | "script" }
+  | { ok: false; error: string };
+
+export async function journalCoachWrapUp(input: { turns: CoachTurn[] }): Promise<CoachWrapUpResult> {
+  await requireProfile();
+  const turns = cleanTurns(input.turns);
+  if (!turns.some((t) => t.answer.trim())) return { ok: true, summary: "", title: "", mood: null, tags: [], advice: "", source: "script" };
+  const ai = await coachWrapUp(turns);
+  if (ai) return { ok: true, ...ai, source: "claude" };
+  // Without Claude: the answers themselves become the entry, tagged by keyword.
+  const summary = answersSummary(turns);
+  return { ok: true, summary, title: "", mood: null, tags: suggestTags(turns.map((t) => t.answer).join("\n")), advice: "", source: "script" };
+}
+
+/* ---------------- Reflect on my week / month ---------------- */
+
+export type ReflectResult = { ok: true; reflection: Reflection } | { ok: false; error: string };
+
+export async function reflectJournal(period: ReflectPeriod): Promise<ReflectResult> {
+  const me = await requireProfile();
+  if (period !== "week" && period !== "month") return { ok: false, error: "Pick a week or a month." };
+  const endDay = await getToday();
+  const startDay = addDays(endDay, -(REFLECT_DAYS[period] - 1));
+  const rows = await prisma.journalEntry.findMany({
+    where: { userId: me.id, date: { gte: keyToDate(startDay), lte: keyToDate(endDay) } },
+    orderBy: { date: "asc" },
+  });
+  const entries = rows
+    .map((r) => ({ day: dateToKey(r.date), mood: r.mood, title: r.title, body: r.body, tags: r.tags }))
+    .filter((e) => e.body.trim() || e.title.trim() || e.mood);
+  if (entries.length < REFLECT_MIN_ENTRIES) {
+    return { ok: false, error: `Write at least ${REFLECT_MIN_ENTRIES} entries in the last ${REFLECT_DAYS[period]} days first. You have ${entries.length}.` };
+  }
+  const withTags = entries.map((e) => ({ ...e, tags: entryTags(e) }));
+  const ai = await coachReflection(withTags, period);
+  const text = ai ?? statsReflection(withTags, period);
+  const data = {
+    startDate: keyToDate(startDay),
+    endDate: keyToDate(endDay),
+    entryCount: entries.length,
+    headline: text.headline,
+    body: text.body,
+    highlights: text.highlights,
+    question: text.question,
+    source: ai ? "claude" : "stats",
+  };
+  const kind = period === "week" ? "WEEK" : "MONTH";
+  const saved = await prisma.journalReflection.upsert({
+    where: { userId_period: { userId: me.id, period: kind } },
+    create: { userId: me.id, period: kind, ...data },
+    update: { ...data, createdAt: new Date() },
+  });
+  revalidatePath("/app/journal");
+  return { ok: true, reflection: toReflection(saved) };
 }
 
 export async function removeJournal(id: string): Promise<ActionResult> {

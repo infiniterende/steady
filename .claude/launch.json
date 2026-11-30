@@ -4,9 +4,28 @@
     {
       "name": "steady-dev",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
       "port": 3000,
       "autoPort": true
+    },
+    {
+      "name": "steady-local-db",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "CLOUD_SQL_INSTANCE=",
+        "GCS_BUCKET=",
+        "DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres",
+        "DIRECT_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres",
+        "npx",
+        "next",
+        "dev",
+        "-p",
+        "3010"
+      ],
+      "port": 3010
     }
   ]
 }

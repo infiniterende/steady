@@ -2,11 +2,12 @@
 
 import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { createPhotoUploads, removeJournal, registerJournalPhotos, removeJournalPhoto, saveJournal } from "@/app/app/actions";
-import { MOODS, PROMPTS, moodOf, wordCount } from "@/lib/journal";
+import { removeJournal, removeJournalPhoto, saveJournal } from "@/app/app/actions";
+import { MAX_TAGS, MOODS, PROMPTS, THEMES, moodOf, normalizeTags, sameTags, suggestTags, tagLabel, wordCount } from "@/lib/journal";
 import { formatDay } from "@/lib/dates";
 import { Lightbox } from "@/components/journal/Lightbox";
-import { PHOTOS_PER_ENTRY, PHOTO_MAX_BYTES, PHOTO_MAX_MB, PHOTO_TYPES } from "@/lib/photos";
+import { PHOTOS_PER_ENTRY } from "@/lib/photos";
+import { usePhotoUpload } from "@/components/journal/usePhotoUpload";
 
 type Photo = { id: string; url: string };
 
@@ -17,6 +18,7 @@ export function JournalComposer({
   initialMood,
   initialTitle,
   initialBody,
+  initialTags,
   prompt,
   photos,
 }: {
@@ -26,6 +28,7 @@ export function JournalComposer({
   initialMood: number | null;
   initialTitle: string;
   initialBody: string;
+  initialTags: string[];
   prompt: string;
   photos: Photo[];
 }) {
@@ -33,12 +36,18 @@ export function JournalComposer({
   const [mood, setMood] = useState<number | null>(initialMood);
   const [title, setTitle] = useState(initialTitle);
   const [body, setBody] = useState(initialBody);
+  // Tags follow the text (keyword suggestions) until the user adds or removes one themselves.
+  const [manualTags, setManualTags] = useState<string[] | null>(() =>
+    initialTags.length && !sameTags(initialTags, suggestTags(`${initialTitle}\n${initialBody}`)) ? initialTags : null,
+  );
+  const [tagDraft, setTagDraft] = useState("");
+  const [tagOpen, setTagOpen] = useState(false);
   const [moodOpen, setMoodOpen] = useState(false);
   const [promptOpen, setPromptOpen] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"idle" | "dirty" | "saved">("idle");
   const [pending, startTransition] = useTransition();
-  const [uploading, startUpload] = useTransition();
+  const [removing, startRemove] = useTransition();
   const [focusTick, setFocusTick] = useState(0);
   const [lightbox, setLightbox] = useState<number | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
@@ -59,7 +68,7 @@ export function JournalComposer({
 
   const save = () =>
     startTransition(async () => {
-      const res = await saveJournal({ day, mood, title, body });
+      const res = await saveJournal({ day, mood, title, body, tags });
       if (!res.ok) return setError(res.error);
       setError("");
       setStatus("saved");
@@ -81,48 +90,24 @@ export function JournalComposer({
     setFocusTick((t) => t + 1);
   };
 
-  const [progress, setProgress] = useState("");
-
+  const { upload: uploadFiles, uploading, progress } = usePhotoUpload(day, photos.length, setError);
   const upload = (files: FileList | null) => {
-    if (!files || !files.length) return;
-    const list = Array.from(files);
-    if (photos.length + list.length > PHOTOS_PER_ENTRY) return setError(`Up to ${PHOTOS_PER_ENTRY} photos per day.`);
-    for (const f of list) {
-      if (!PHOTO_TYPES[f.type]) return setError(`${f.name || "That file"} isn't a JPEG, PNG, WebP or GIF.`);
-      if (f.size > PHOTO_MAX_BYTES) return setError(`${f.name || "That photo"} is over ${PHOTO_MAX_MB} MB.`);
-    }
-    setError("");
-    startUpload(async () => {
-      // Straight from the browser to storage, so photo size isn't limited by the app server.
-      const done: string[] = [];
-      let failure = "";
-      const signed = await createPhotoUploads({ day, types: list.map((f) => f.type) });
-      if (!signed.ok) failure = signed.error;
-      else {
-        for (const [i, f] of list.entries()) {
-          setProgress(list.length > 1 ? `Uploading ${i + 1} of ${list.length}…` : "Uploading…");
-          const { path, url, headers } = signed.uploads[i];
-          try {
-            const res = await fetch(url, { method: "PUT", headers, body: f });
-            if (!res.ok) throw new Error(String(res.status));
-          } catch {
-            failure = "Upload failed. Check your connection and try again.";
-            break;
-          }
-          done.push(path);
-        }
-      }
-      if (done.length) {
-        const res = await registerJournalPhotos({ day, paths: done });
-        if (!res.ok) failure = res.error;
-      }
-      setProgress("");
-      setError(failure);
-      if (fileRef.current) fileRef.current.value = "";
-    });
+    uploadFiles(files);
+    if (fileRef.current) fileRef.current.value = ""; // files were already copied; lets the same photo be picked again
   };
 
   const m = moodOf(mood);
+  const autoTags = suggestTags(`${title}\n${body}`);
+  const tags = manualTags ?? autoTags;
+  const setTags = (next: string[]) => {
+    setManualTags(normalizeTags(next));
+    dirty();
+  };
+  const addTag = (t: string) => {
+    if (t.trim()) setTags([...tags, t]);
+    setTagDraft("");
+    setTagOpen(false);
+  };
   const words = wordCount(body);
   const dateLabel = day === today ? "Today" : formatDay(day, { weekday: "short", month: "short", day: "numeric" });
 
@@ -215,6 +200,75 @@ export function JournalComposer({
         className="min-h-[220px] w-full resize-none border-0 bg-transparent p-0 text-[16px] leading-[1.7] text-[#5B4A3F] outline-none placeholder:text-[#C9C0B8]"
       />
 
+      {/* tags */}
+      <div className="relative mt-3 flex flex-wrap items-center gap-1.5" aria-label="Tags">
+        {tags.map((t) => (
+          <span
+            key={t}
+            className="inline-flex items-center gap-1 rounded-full py-1 pl-2.5 pr-1 text-[12px] font-semibold"
+            style={
+              manualTags
+                ? { background: "#EEF3E3", color: "#6F8A3A" }
+                : { background: "transparent", color: "#8A9A63", border: "1px dashed #C9D6A8" }
+            }
+          >
+            #{tagLabel(t)}
+            <button
+              type="button"
+              title={`Remove ${tagLabel(t)}`}
+              onClick={() => setTags(tags.filter((x) => x !== t))}
+              className="grid h-5 w-5 cursor-pointer place-items-center rounded-full border-0 bg-transparent text-[13px] leading-none text-current hover:bg-white/70"
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        {!manualTags && tags.length > 0 && <span className="text-[11px] text-[#B8AFA7]">suggested</span>}
+        {tags.length < MAX_TAGS && (
+          <button
+            type="button"
+            aria-expanded={tagOpen}
+            onClick={() => setTagOpen((o) => !o)}
+            className="cursor-pointer rounded-full border border-[#E6E0DA] bg-white px-2.5 py-1 text-[12px] font-semibold text-[#9A8F86] hover:bg-[#F7F4F1]"
+          >
+            + Tag
+          </button>
+        )}
+        {tagOpen && (
+          <div className="absolute left-0 top-[calc(100%+6px)] z-20 w-[300px] max-w-[calc(100vw-48px)] rounded-2xl border border-[#E6E0DA] bg-white p-3 shadow-[0_12px_30px_rgba(91,74,63,0.14)]">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                addTag(tagDraft);
+              }}
+            >
+              <input
+                autoFocus
+                value={tagDraft}
+                onChange={(e) => setTagDraft(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setTagOpen(false)}
+                placeholder="Your own tag, then Enter"
+                aria-label="New tag"
+                maxLength={24}
+                className="mb-2 w-full rounded-xl border border-[#E6E0DA] px-3 py-2 text-[13px] text-[#5B4A3F] outline-none focus:border-[#A9C46C]"
+              />
+            </form>
+            <div className="flex flex-wrap gap-1">
+              {THEMES.filter((t) => !tags.includes(t.key)).map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => addTag(t.key)}
+                  className="cursor-pointer rounded-full border-0 bg-[#F7F4F1] px-2.5 py-1 text-[12px] font-semibold text-[#5B4A3F] hover:bg-[#EEF3E3]"
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* photos */}
       {photos.length > 0 && (
         <div className={`mt-4 grid gap-3 ${photos.length === 1 ? "grid-cols-1" : "grid-cols-2"}`}>
@@ -235,8 +289,8 @@ export function JournalComposer({
               <button
                 type="button"
                 title="Remove photo"
-                disabled={uploading}
-                onClick={() => startUpload(async () => { const r = await removeJournalPhoto(p.id); if (!r.ok) setError(r.error); })}
+                disabled={uploading || removing}
+                onClick={() => startRemove(async () => { const r = await removeJournalPhoto(p.id); if (!r.ok) setError(r.error); })}
                 className="absolute right-2.5 top-2.5 grid h-8 w-8 cursor-pointer place-items-center rounded-full border-0 bg-[#F08A9B] text-sm text-white shadow-[0_4px_12px_rgba(0,0,0,0.2)] opacity-0 transition group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100"
               >
                 ×

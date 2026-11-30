@@ -1,8 +1,10 @@
-import { JournalComposer } from "@/components/journal/JournalComposer";
+import { JournalEditor } from "@/components/journal/JournalEditor";
 import { JournalTimeline } from "@/components/journal/JournalTimeline";
 import { JournalStats } from "@/components/journal/JournalStats";
+import { JournalInsights } from "@/components/journal/JournalInsights";
+import { JournalReflect } from "@/components/journal/JournalReflect";
 import { Completion } from "@/components/journal/Completion";
-import { getJournalEntries, getJournalEntry, getToday, requireProfile } from "@/lib/data";
+import { getJournalEntries, getJournalEntry, getReflections, getToday, requireProfile } from "@/lib/data";
 import { addDays, formatDay, isDayKey } from "@/lib/dates";
 import { journalStreak, promptFor } from "@/lib/journal";
 
@@ -14,7 +16,7 @@ export default async function JournalPage({ searchParams }: PageProps<"/app/jour
   const params = await searchParams;
   const day = isDayKey(params.d) && params.d <= today ? params.d : today;
 
-  const [entry, entries] = await Promise.all([getJournalEntry(me.id, day), getJournalEntries(me.id, 60)]);
+  const [entry, entries, reflections] = await Promise.all([getJournalEntry(me.id, day), getJournalEntries(me.id, 60), getReflections(me.id)]);
 
   const month = today.slice(0, 7);
   const monthEntries = entries.filter((e) => e.day.startsWith(month));
@@ -34,7 +36,7 @@ export default async function JournalPage({ searchParams }: PageProps<"/app/jour
               <svg width="16" height="16" viewBox="0 0 24 24" style={{ fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round" }}><path d="M6 17V11a6 6 0 0 1 12 0v6l1.5 2h-15zM10 21h4" /></svg>
             </span>
           </div>
-          <JournalComposer
+          <JournalEditor
             key={day}
             day={day}
             today={today}
@@ -42,6 +44,7 @@ export default async function JournalPage({ searchParams }: PageProps<"/app/jour
             initialMood={entry?.mood ?? null}
             initialTitle={entry?.title ?? ""}
             initialBody={entry?.body ?? ""}
+            initialTags={entry?.tags ?? []}
             prompt={promptFor(day)}
             photos={entry?.photos ?? []}
           />
@@ -54,6 +57,12 @@ export default async function JournalPage({ searchParams }: PageProps<"/app/jour
 
       <aside className="flex min-w-0 flex-[1_1_300px] flex-col gap-5 md:min-w-[260px] md:max-w-[360px]">
         {todayDone && <Completion name={me.name} streak={streak} dateLabel={formatDay(today, { weekday: "long", month: "long", day: "numeric" })} />}
+        <section className={`${card} p-5`}>
+          <JournalReflect initial={reflections} today={today} />
+        </section>
+        <section className={`${card} p-5`}>
+          <JournalInsights entries={entries} />
+        </section>
         <section className={`${card} p-5`}>
           <JournalStats entries={monthEntries} monthLabel={monthLabel} />
         </section>

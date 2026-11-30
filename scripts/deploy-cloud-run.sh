@@ -44,7 +44,14 @@ for pair in "steady-stripe-key:${STRIPE_SECRET_KEY:-}" "steady-stripe-webhook:${
   if [ -n "$value" ]; then V="$(mktemp)"; printf '%s' "$value" > "$V"; put_secret "$name" "$V"; rm -f "$V"; fi
   gcloud secrets describe "$name" >/dev/null 2>&1 || { echo "Missing secret $name: rerun with STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET set." >&2; exit 1; }
 done
-for s in steady-db-password steady-sa-key steady-auth-secret steady-stripe-key steady-stripe-webhook; do
+# Optional Claude key (guided journal, "Help me start"): pass ANTHROPIC_API_KEY once; later runs reuse the secret.
+SECRETS="steady-db-password steady-sa-key steady-auth-secret steady-stripe-key steady-stripe-webhook"
+EXTRA_SECRETS=""
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then V="$(mktemp)"; printf '%s' "$ANTHROPIC_API_KEY" > "$V"; put_secret steady-anthropic-key "$V"; rm -f "$V"; fi
+if gcloud secrets describe steady-anthropic-key >/dev/null 2>&1; then
+  SECRETS="$SECRETS steady-anthropic-key"; EXTRA_SECRETS=",ANTHROPIC_API_KEY=steady-anthropic-key:latest"
+fi
+for s in $SECRETS; do
   gcloud secrets add-iam-policy-binding "$s" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor >/dev/null
 done
 
@@ -55,6 +62,6 @@ gcloud builds submit --config cloudbuild.yaml \
 gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --allow-unauthenticated \
   --service-account "$SA" --min-instances 0 --max-instances 5 --memory 1Gi --cpu 1 \
   --set-env-vars "CLOUD_SQL_INSTANCE=$P:$REGION:steady-db,CLOUD_SQL_USER=steady_app,CLOUD_SQL_DATABASE=steady,GCS_BUCKET=$P-journal,NEXT_PUBLIC_SITE_URL=$SITE_URL,DATABASE_URL=postgresql://unused:unused@localhost:5432/unused,DIRECT_URL=postgresql://unused:unused@localhost:5432/unused" \
-  --set-secrets "CLOUD_SQL_PASSWORD=steady-db-password:latest,GCP_SERVICE_ACCOUNT_JSON=steady-sa-key:latest,AUTH_SECRET=steady-auth-secret:latest,STRIPE_SECRET_KEY=steady-stripe-key:latest,STRIPE_WEBHOOK_SECRET=steady-stripe-webhook:latest"
+  --set-secrets "CLOUD_SQL_PASSWORD=steady-db-password:latest,GCP_SERVICE_ACCOUNT_JSON=steady-sa-key:latest,AUTH_SECRET=steady-auth-secret:latest,STRIPE_SECRET_KEY=steady-stripe-key:latest,STRIPE_WEBHOOK_SECRET=steady-stripe-webhook:latest$EXTRA_SECRETS"
 
 echo; echo "Live at: $(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
